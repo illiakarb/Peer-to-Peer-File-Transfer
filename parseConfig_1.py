@@ -17,7 +17,7 @@ def parse_peerinfo(filepath="PeerInfo.cfg"):
                 'peer_id': parts[0],
                 'host_name': parts[1],
                 'port_number': int(parts[2]),
-                # 'has_file': parts[2] == '1'
+                'has_file': parts[3] == '1'
             }
             peers.append(peer)
     return peers

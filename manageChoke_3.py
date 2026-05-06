@@ -1,27 +1,11 @@
-import os
-import importlib.util
 import threading
 import random
+import time
 
-# load a python file by path
-def load_module(module_name, file_name):
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    full_path = os.path.join(base_dir, file_name)
-    spec = importlib.util.spec_from_file_location(module_name, full_path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+from parseConfig_1 import parse_common_config
+from buildMessage_2 import build_choke, build_unchoke
+from log_2 import peerLog
 
-# load our files
-parse_config_module = load_module("parse_config_module", "parseConfig_1.py")
-build_message_module = load_module("build_message_module", "buildMessage_2.py")
-log_module = load_module("log_module", "log_2.py")
-
-# use helper functions from the files
-parse_common_config = parse_config_module.parse_common_config
-build_choke = build_message_module.build_choke
-build_unchoke = build_message_module.build_unchoke
-peerLog = log_module.peerLog
 
 class ChokeManager:
     # choke manager for one peer
@@ -31,12 +15,9 @@ class ChokeManager:
 
         # read choke values from Common.cfg
         config = parse_common_config(common_cfg_path)
-        preferred_neighbors_str = config["NumberOfPreferredNeighbors"]
-        unchoking_interval_str = config["UnchokingInterval"]
-        optimistic_interval_str = config["OptimisticUnchokingInterval"]
-        self.number_of_preferred_neighbors = int(preferred_neighbors_str)
-        self.unchoking_interval = int(unchoking_interval_str)
-        self.optimistic_unchoking_interval = int(optimistic_interval_str)
+        self.number_of_preferred_neighbors = int(config["NumberOfPreferredNeighbors"])
+        self.unchoking_interval = int(config["UnchokingInterval"])
+        self.optimistic_unchoking_interval = int(config["OptimisticUnchokingInterval"])
 
         # store neighbor state
         self.interested_neighbors = set()
@@ -62,31 +43,24 @@ class ChokeManager:
     def add_neighbor(self, peer_id):
         peer_id = int(peer_id)
         with self.lock:
-            is_newly_choked = peer_id not in self.choked_neighbors
-            if is_newly_choked:
+            if peer_id not in self.choked_neighbors:
                 self.choked_neighbors[peer_id] = True
-            is_new_download = peer_id not in self.download_rates
-            if is_new_download:
+            if peer_id not in self.download_rates:
                 self.download_rates[peer_id] = 0
 
     # remove a neighbor if needed
     def remove_neighbor(self, peer_id):
         peer_id = int(peer_id)
         with self.lock:
-            in_interested_neighbors = peer_id in self.interested_neighbors
-            if in_interested_neighbors:
+            if peer_id in self.interested_neighbors:
                 self.interested_neighbors.remove(peer_id)
-            in_preferred_neighbors = peer_id in self.preferred_neighbors
-            if in_preferred_neighbors:
+            if peer_id in self.preferred_neighbors:
                 self.preferred_neighbors.remove(peer_id)
-            in_choked_neighbors = peer_id in self.choked_neighbors
-            if in_choked_neighbors:
+            if peer_id in self.choked_neighbors:
                 del self.choked_neighbors[peer_id]
-            in_download_rates = peer_id in self.download_rates
-            if in_download_rates:
+            if peer_id in self.download_rates:
                 del self.download_rates[peer_id]
-            is_optimistic_unchoked_neighbor = self.optimistic_unchoked_neighbor == peer_id
-            if is_optimistic_unchoked_neighbor:
+            if self.optimistic_unchoked_neighbor == peer_id:
                 self.optimistic_unchoked_neighbor = None
 
     # update whether this peer has the full file
@@ -120,10 +94,7 @@ class ChokeManager:
             if peer_id not in self.download_rates:
                 self.download_rates[peer_id] = 0
 
-            curr_tot = self.download_rates[peer_id]
-            new_tot = curr_tot + num_bytes
-            self.download_rates[peer_id] = new_tot
-
+            self.download_rates[peer_id] = self.download_rates[peer_id] + num_bytes
 
     # get the current preferred neighbors
     def get_preferred_neighbors(self):
@@ -145,12 +116,63 @@ class ChokeManager:
                 return True
             return self.choked_neighbors[peer_id]
 
+    # start both choke timer loops
+    def start(self):
+        if self.running:
+            return
+
+        self.running = True
+
+        self.preferred_thread = threading.Thread(
+            target=self._preferred_neighbor_loop,
+            daemon=True
+        )
+
+        self.optimistic_thread = threading.Thread(
+            target=self._optimistic_unchoke_loop,
+            daemon=True
+        )
+
+        self.preferred_thread.start()
+        self.optimistic_thread.start()
+
+    # stop the choke timer loops
+    def stop(self):
+        self.running = False
+
+        if self.preferred_thread is not None:
+            self.preferred_thread.join(timeout=1)
+
+        if self.optimistic_thread is not None:
+            self.optimistic_thread.join(timeout=1)
+
+    # run preferred neighbor selection every unchoking interval
+    def _preferred_neighbor_loop(self):
+        while self.running:
+            time.sleep(self.unchoking_interval)
+
+            try:
+                self.recalculate_preferred_neighbors()
+            except Exception as e:
+                print("preferred neighbor loop error:", e)
+
+    # run optimistic unchoking every optimistic interval
+    def _optimistic_unchoke_loop(self):
+        while self.running:
+            time.sleep(self.optimistic_unchoking_interval)
+
+            try:
+                self.recalculate_optimistic_unchoked_neighbor()
+            except Exception as e:
+                print("optimistic unchoke loop error:", e)
+
     # choose preferred neighbors using interest and download rate
     def recalculate_preferred_neighbors(self):
         with self.lock:
             interested_list = []
             for peer_id in self.interested_neighbors:
                 interested_list.append(peer_id)
+
             # nobody wants our pieces right now
             if len(interested_list) == 0:
                 self.preferred_neighbors = set()
@@ -167,6 +189,7 @@ class ChokeManager:
             if self.has_complete_file:
                 random.shuffle(interested_list)
                 chosen = interested_list[:k]
+
             # otherwise pick the interested neighbors with the highest download rate
             else:
                 random.shuffle(interested_list)
@@ -175,6 +198,7 @@ class ChokeManager:
                     reverse=True
                 )
                 chosen = interested_list[:k]
+
             self.preferred_neighbors = set(chosen)
             self._apply_choke_states_locked()
 
@@ -182,6 +206,7 @@ class ChokeManager:
             preferred_list = list(self.preferred_neighbors)
             preferred_list.sort()
             peerLog(self.my_peer_id, f"has the preferred neighbors {preferred_list}")
+
             # reset interval totals for the next round
             self._reset_download_rates_locked()
 
@@ -189,15 +214,18 @@ class ChokeManager:
     def recalculate_optimistic_unchoked_neighbor(self):
         with self.lock:
             candidates = []
+
             for peer_id in self.interested_neighbors:
                 is_currently_choked = True
                 if peer_id in self.choked_neighbors:
                     is_currently_choked = self.choked_neighbors[peer_id]
+
                 is_preferred = peer_id in self.preferred_neighbors
 
                 # only interested and currently choked neighbors can be candidates
                 if is_currently_choked and not is_preferred:
                     candidates.append(peer_id)
+
             old_optimistic = self.optimistic_unchoked_neighbor
 
             # no valid optimistic neighbor right now
@@ -205,6 +233,7 @@ class ChokeManager:
                 self.optimistic_unchoked_neighbor = None
                 self._apply_choke_states_locked()
                 return
+
             new_optimistic = random.choice(candidates)
             self.optimistic_unchoked_neighbor = new_optimistic
             self._apply_choke_states_locked()
@@ -232,25 +261,34 @@ class ChokeManager:
                 should_be_unchoked = True
             if peer_id == self.optimistic_unchoked_neighbor:
                 should_be_unchoked = True
+
             currently_choked = True
             if peer_id in self.choked_neighbors:
                 currently_choked = self.choked_neighbors[peer_id]
+
             if should_be_unchoked and currently_choked:
                 self._send_unchoke_locked(peer_id)
+
             elif (not should_be_unchoked) and (not currently_choked):
                 self._send_choke_locked(peer_id)
 
     # send a choke message and update local state
     def _send_choke_locked(self, peer_id):
-        message_bytes = build_choke()
-        self.send_raw_message(peer_id, message_bytes)
-        self.choked_neighbors[peer_id] = True
+        try:
+            message_bytes = build_choke()
+            self.send_raw_message(peer_id, message_bytes)
+            self.choked_neighbors[peer_id] = True
+        except Exception as e:
+            print(f"error sending choke to peer {peer_id}: {e}")
 
     # send an unchoke message and update local state
     def _send_unchoke_locked(self, peer_id):
-        message_bytes = build_unchoke()
-        self.send_raw_message(peer_id, message_bytes)
-        self.choked_neighbors[peer_id] = False
+        try:
+            message_bytes = build_unchoke()
+            self.send_raw_message(peer_id, message_bytes)
+            self.choked_neighbors[peer_id] = False
+        except Exception as e:
+            print(f"error sending unchoke to peer {peer_id}: {e}")
 
     # reset download totals after each preferred-neighbor round
     def _reset_download_rates_locked(self):
